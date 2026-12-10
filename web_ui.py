@@ -210,6 +210,9 @@ class WebServer(ThreadingHTTPServer):
 
     def update(self, job_id, **values):
         with self.lock:
+            # A submitted conversion can outlive its list entry.
+            if job_id not in self.jobs:
+                return
             self.jobs[job_id].update(values)
             if any(key not in ('log', 'progress') for key in values):
                 self.persist_job(job_id)
@@ -229,13 +232,12 @@ class WebServer(ThreadingHTTPServer):
         with self.lock:
             return [self.snapshot(job['id']) for job in sorted(self.jobs.values(), key=lambda job: job.get('created_at', 0))]
 
-    def delete_completed_jobs(self):
+    def delete_jobs(self, *, completed_only):
         deleted, failed = [], []
         with self.lock:
-            completed = [job_id for job_id, job in self.jobs.items()
-                         if job['status'] in ('done', 'screenshots')]
-            for job_id in completed:
-                job = self.jobs[job_id]
+            for job_id, job in list(self.jobs.items()):
+                if completed_only and job['status'] not in ('done', 'screenshots'):
+                    continue
                 job['deleted'] = True
                 try:
                     self.persist_job(job_id)
@@ -259,9 +261,22 @@ class WebServer(ThreadingHTTPServer):
             self.persist_job(job_id)
         return job_id
 
+    def submit_job(self, filename, kind, source=None, options=None, job_id=None):
+        with self.lock:
+            job_id = self.add_job(filename, kind, job_id=job_id, source=source, options=options)
+            if kind == 'downloader':
+                self.executor.submit(self.setup_downloader, job_id)
+            elif kind == 'screenshots':
+                self.executor.submit(self.import_screenshots, job_id, source, options)
+            else:
+                self.executor.submit(self.convert, job_id, source, options)
+            return self.snapshot(job_id)
+
     def retry_job(self, job_id):
         with self.lock:
-            job = self.jobs[job_id]
+            job = self.jobs.get(job_id)
+            if job is None:
+                return 404, {'error': '任务不存在。'}
             if job['status'] in ('queued', 'running', 'done'):
                 return 200, self.snapshot(job_id)
             successor = job.get('retry_job_id')
@@ -285,15 +300,13 @@ class WebServer(ThreadingHTTPServer):
             if job.get('legacy'):
                 self.update(retry_id, legacy=True, recovery_note=job['recovery_note'])
             self.update(job_id, retry_job_id=retry_id)
-            if job['kind'] == 'screenshots':
-                self.executor.submit(self.import_screenshots, retry_id, source, 'auto')
-            else:
-                self.executor.submit(self.convert, retry_id, source, options)
+            worker = self.import_screenshots if job['kind'] == 'screenshots' else self.convert
+            self.executor.submit(worker, retry_id, source, options)
             return 202, self.snapshot(retry_id)
 
     def run_command(self, job_id, command, cwd):
         self.update(job_id, status='running', progress=None)
-        log = self.snapshot(job_id)['log']
+        log = (self.snapshot(job_id) or {}).get('log', '')
         with subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               encoding='utf-8', errors='replace') as process:
@@ -308,7 +321,10 @@ class WebServer(ThreadingHTTPServer):
                 raise RuntimeError('处理失败，请查看上方日志。')
 
     def fail_job(self, job_id, error):
-        self.update(job_id, status='error', log=(self.snapshot(job_id)['log'] + '\n' + str(error))[-16000:])
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job:
+                self.update(job_id, status='error', log=(job['log'] + '\n' + str(error))[-16000:])
 
     def finish_pdf(self, job_id):
         pdfs = list((self.work_root / job_id / 'output').glob('*.pdf'))
@@ -349,21 +365,19 @@ class WebServer(ThreadingHTTPServer):
         except Exception as error:
             self.fail_job(job_id, error)
 
-    def compose(self, job_id):
-        folder = self.snapshot(job_id)['screenshots_path']
-        enhance = self.job_specs.get(job_id, {}).get('options', {}).get('enhance_pdf', False)
+    def compose(self, job_id, folder, enhance):
         command = [sys.executable, '-X', 'utf8', '-u', '-c',
                    'import sys; sys.path.insert(0, sys.argv[1]); '
                    'from video2pdfslides import convert_screenshots_to_pdf; '
                    'convert_screenshots_to_pdf(sys.argv[2], enhance_pdf=sys.argv[3] == "true")',
-                   str(PROJECT_ROOT), folder, str(enhance).lower()]
+                   str(PROJECT_ROOT), str(folder), str(enhance).lower()]
         try:
             self.run_command(job_id, command, self.work_root / job_id)
             self.finish_pdf(job_id)
         except Exception as error:
             self.fail_job(job_id, error)
 
-    def import_screenshots(self, job_id, source, mode):
+    def import_screenshots(self, job_id, source, options):
         try:
             self.update(job_id, status='running')
             folder = self.work_root / job_id / 'output' / (source.name or 'screenshots')
@@ -374,10 +388,10 @@ class WebServer(ThreadingHTTPServer):
                 self.update(job_id, progress=dict(stage='copy', current=index + 1, total=len(files),
                                                  percent=int((index + 1) * 100 / len(files))))
             self.update(job_id, screenshots_path=str(folder), pages=len(files))
-            if mode in ('review', 'png'):
-                self.update(job_id, status='review' if mode == 'review' else 'screenshots')
+            if options['mode'] in ('review', 'png'):
+                self.update(job_id, status='review' if options['mode'] == 'review' else 'screenshots')
             else:
-                self.compose(job_id)
+                self.compose(job_id, folder, options['enhance_pdf'])
         except Exception as error:
             self.fail_job(job_id, error)
 
@@ -567,14 +581,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             folder.rmdir()
             self.send_json(400, {"error": str(error)})
             return
-        self.server.add_job(filename, job_id=job_id, source=source, options=options)
-        self.server.executor.submit(self.server.convert, job_id, source, options)
-        self.send_json(202, self.server.snapshot(job_id))
+        self.send_json(202, self.server.submit_job(filename, 'video', source, options, job_id=job_id))
 
     def handle_action(self, path):
-        if path == '/api/jobs/completed/delete':
+        if path in ('/api/jobs/completed/delete', '/api/jobs/all/delete'):
             self.read_json()
-            self.send_json(200, self.server.delete_completed_jobs())
+            self.send_json(200, self.server.delete_jobs(completed_only=path == '/api/jobs/completed/delete'))
         elif path == '/api/local-sources':
             self.send_json(200, {'videos': resolve_local_sources(self.read_json().get('source'))})
         elif path == '/api/video-folder':
@@ -601,9 +613,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             open_folder(folder)
             self.send_json(200, {'path': str(folder)})
         elif path == '/api/downloader':
-            job_id = self.server.add_job('安装 / 更新视频下载器', 'downloader')
-            self.server.executor.submit(self.server.setup_downloader, job_id)
-            self.send_json(202, self.server.snapshot(job_id))
+            self.send_json(202, self.server.submit_job('安装 / 更新视频下载器', 'downloader'))
         elif path == '/api/sources':
             payload = self.read_json()
             kind, source = payload.get('kind'), payload.get('source')
@@ -627,12 +637,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 filename = source.name
             else:
                 raise ValueError('输入来源无效。')
-            job_id = self.server.add_job(filename, kind, source=source, options=options)
-            if kind == 'screenshots':
-                self.server.executor.submit(self.server.import_screenshots, job_id, source, options['mode'])
-            else:
-                self.server.executor.submit(self.server.convert, job_id, source, options)
-            self.send_json(202, self.server.snapshot(job_id))
+            self.send_json(202, self.server.submit_job(filename, kind, source, options))
         else:
             match = re.fullmatch(r'/api/jobs/([a-f0-9]{32})/(open|review|retry)', path)
             if not match:
@@ -654,7 +659,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if choice not in ('generate', 'keep'):
                     raise ValueError('检查操作无效。')
                 with self.server.lock:
-                    current = self.server.jobs[job_id]
+                    current = self.server.jobs.get(job_id)
+                    if current is None:
+                        self.send_json(404, {'error': '任务不存在。'})
+                        return True
                     if current['status'] != 'review':
                         self.send_json(409, {'error': '该任务当前不在人工检查阶段。'})
                         return True
@@ -663,9 +671,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                     current['status'] = 'queued' if choice == 'generate' else 'screenshots'
                     current['pages'] = len(list(Path(current['screenshots_path']).glob('*.png')))
                     self.server.persist_job(job_id)
-                if choice == 'generate':
-                    self.server.executor.submit(self.server.compose, job_id)
-                self.send_json(202 if choice == 'generate' else 200, self.server.snapshot(job_id))
+                    if choice == 'generate':
+                        options = self.server.job_specs.get(job_id, {}).get('options', {})
+                        self.server.executor.submit(self.server.compose, job_id, current['screenshots_path'],
+                                                    options.get('enhance_pdf', False))
+                    result = self.server.snapshot(job_id)
+                self.send_json(202 if choice == 'generate' else 200, result)
         return True
 
 

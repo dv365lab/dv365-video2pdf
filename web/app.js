@@ -4,12 +4,16 @@ const $ = (id) => document.getElementById(id);
 const extensions = new Set(["mp4", "avi", "mov", "mkv", "webm", "m4v", "wmv", "mpg", "mpeg", "ts", "mts", "m2ts", "flv"]);
 const entries = [];
 let uploading = false;
+let currentSubmission = null;
 let rejectedFiles = [];
 let uploadToken = document.querySelector('meta[name="upload-token"]').content;
 let retryingAll = false;
 let downloadingAll = false;
-let deletingCompleted = false;
+let deleting = null;
+let restoring = false;
+let installingDownloader = false;
 const deletedJobIds = new Set();
+let failedClearIds = new Set();
 let activeRequests = 0;
 const requestWaiters = [];
 // A recovery link can reconnect a pre-upgrade batch without stopping its server.
@@ -52,20 +56,25 @@ function canRetry(entry) {
 }
 
 function updateCount() {
+  const clearing = deleting === "all";
   const pending = entries.filter((entry) => entry.state === "pending").length;
   $("selection-count").textContent = pending ? `${pending} 个任务待处理` : "还未添加待处理任务";
   $("queue-count").textContent = `${entries.length} 个任务`;
   $("empty").hidden = entries.length > 0;
-  $("convert").disabled = !pending || uploading;
+  $("convert").disabled = !pending || uploading || clearing;
   const failed = entries.filter(canRetry).length;
-  $("retry-failed").disabled = !failed || retryingAll;
+  $("retry-failed").disabled = !failed || retryingAll || clearing;
   $("retry-failed").textContent = retryingAll ? "正在重试…" : `一键重试失败任务${failed ? `（${failed}）` : ""}`;
   const completed = entries.filter((entry) => entry.state === "done" && entry.downloadUrl).length;
   $("download-all").disabled = !completed || downloadingAll;
   $("download-all").textContent = downloadingAll ? "正在准备浏览器下载…" : `打包下载全部 PDF${completed ? `（${completed}）` : ""}`;
   const removable = entries.filter((entry) => entry.id && ["done", "screenshots"].includes(entry.state)).length;
-  $("delete-completed").disabled = !removable || deletingCompleted;
-  $("delete-completed").textContent = deletingCompleted ? "正在删除任务记录…" : `删除已完成任务${removable ? `（${removable}）` : ""}`;
+  $("delete-completed").disabled = !removable || Boolean(deleting);
+  $("delete-completed").textContent = deleting === "completed" ? "正在删除任务记录…" : `删除已完成任务${removable ? `（${removable}）` : ""}`;
+  $("delete-all").disabled = (!entries.length && !failedClearIds.size) || Boolean(deleting) || restoring || installingDownloader || retryingAll || entries.some((entry) => entry.retrying);
+  $("delete-all").textContent = clearing ? "正在清空…" : "清空任务列表";
+  $("restore-jobs").disabled = restoring || clearing;
+  $("setup-downloader").disabled = installingDownloader || clearing;
   updateDropFeedback();
 }
 
@@ -89,6 +98,15 @@ function makeElement(tag, className, text) {
   element.className = className;
   if (text !== undefined) element.textContent = text;
   return element;
+}
+
+function removeEntry(entry) {
+  const index = entries.indexOf(entry);
+  if (index < 0) return;
+  clearTimeout(entry.pollTimer);
+  entry.id = null;
+  entry.card.remove();
+  entries.splice(index, 1);
 }
 
 function addEntry(values) {
@@ -115,8 +133,7 @@ function addEntry(values) {
   const remove = makeElement("button", "remove", "移除");
   remove.type = "button";
   remove.addEventListener("click", () => {
-    entries.splice(entries.indexOf(entry), 1);
-    entry.card.remove();
+    removeEntry(entry);
     updateCount();
   });
   entry.actions.append(remove);
@@ -232,6 +249,7 @@ function actionButton(entry, label, handler) {
   const button = makeElement("button", "secondary", label);
   button.type = "button";
   button.addEventListener("click", async () => {
+    if (deleting === "all") return;
     button.disabled = true;
     try { await handler(); }
     catch (error) { $("notice").textContent = error.message; }
@@ -292,7 +310,7 @@ function renderJob(entry, job) {
 
 async function poll(entry) {
   clearTimeout(entry.pollTimer);
-  if (entry.polling) return;
+  if (!entry.id || entry.polling) return;
   entry.polling = true;
   const id = entry.id;
   try {
@@ -333,8 +351,9 @@ async function submitEntry(entry, options) {
 }
 
 async function retryEntry(entry) {
-  if (entry.retrying) return;
+  if (entry.retrying || deleting === "all") return;
   entry.retrying = true;
+  updateCount();
   clearTimeout(entry.pollTimer);
   try {
     // A connection problem may hide a successful result. Read its state before retrying.
@@ -355,7 +374,7 @@ async function retryEntry(entry) {
 }
 
 $("retry-failed").addEventListener("click", async () => {
-  if (retryingAll) return;
+  if ($("retry-failed").disabled) return;
   retryingAll = true;
   const failed = entries.filter(canRetry);
   updateCount();
@@ -364,7 +383,9 @@ $("retry-failed").addEventListener("click", async () => {
 });
 
 async function restoreJobs() {
-  $("restore-jobs").disabled = true;
+  if (restoring) return;
+  restoring = true;
+  updateCount();
   try {
     let result;
     let legacy = false;
@@ -378,13 +399,9 @@ async function restoreJobs() {
       legacy = true;
     }
     result.jobs = result.jobs.filter((job) => !deletedJobIds.has(job.id));
-    const replaced = new Set(result.jobs.filter((job) => job.retry_job_id).map((job) => job.id));
+    const replaced = new Set(result.jobs.filter((job) => job.retry_job_id && !failedClearIds.has(job.id)).map((job) => job.id));
     for (const entry of [...entries]) {
-      if (!replaced.has(entry.id)) continue;
-      clearTimeout(entry.pollTimer);
-      entry.id = null;
-      entry.card.remove();
-      entries.splice(entries.indexOf(entry), 1);
+      if (replaced.has(entry.id)) removeEntry(entry);
     }
     for (const job of result.jobs) {
       if (replaced.has(job.id)) continue;
@@ -399,35 +416,60 @@ async function restoreJobs() {
     $("notice").textContent = error.status === 404
       ? "当前服务需要更新。请等本批转换结束后重新启动 start_web.bat，再点击“恢复任务列表”。"
       : "暂时无法恢复任务列表，请确认服务启动后点击“恢复任务列表”。";
-  } finally { $("restore-jobs").disabled = false; }
+  } finally { restoring = false; updateCount(); }
 }
-$("restore-jobs").addEventListener("click", restoreJobs);
-$("delete-completed").addEventListener("click", async () => {
-  if ($("delete-completed").disabled) return;
-  deletingCompleted = true;
+$("restore-jobs").addEventListener("click", () => {
+  if (!$("restore-jobs").disabled) return restoreJobs();
+});
+async function deleteJobs(scope) {
+  if ($(`delete-${scope}`).disabled) return;
+  const all = scope === "all";
+  const originalEntries = new Set(entries);
+  deleting = scope;
   updateCount();
-  $("notice").textContent = "正在删除已完成的任务记录，文件会保留…";
+  $("notice").textContent = all && currentSubmission ? "正在等待当前提交结束，然后清空任务列表…" : "正在删除任务记录，文件会保留…";
   try {
-    const result = await post("/api/jobs/completed/delete");
+    // Finish registering the current upload before asking the server to clear its records.
+    if (all && currentSubmission) await Promise.allSettled([currentSubmission]);
+    const result = await post(`/api/jobs/${scope}/delete`);
     const deleted = new Set(result.deleted_ids);
-    for (const id of deleted) deletedJobIds.add(id);
-    for (const entry of [...entries]) {
-      if (!deleted.has(entry.id)) continue;
-      clearTimeout(entry.pollTimer);
-      entry.id = null;
-      entry.card.remove();
-      entries.splice(entries.indexOf(entry), 1);
+    const failed = new Set(result.failed_ids);
+    if (all) failedClearIds = failed;
+    for (const id of deleted) {
+      deletedJobIds.add(id);
+      failedClearIds.delete(id);
     }
-    $("notice").textContent = `已删除 ${deleted.size} 个已完成任务的记录，PDF、PNG 和视频文件全部保留。${result.failed_ids.length ? `另有 ${result.failed_ids.length} 个记录删除失败，请重试。` : ""}`;
+    let removedCount = 0;
+    for (const entry of [...entries]) {
+      if (deleted.has(entry.id) || (all && originalEntries.has(entry) && !failed.has(entry.id))) {
+        if (entry.id) deletedJobIds.add(entry.id);
+        removeEntry(entry);
+        removedCount += 1;
+      }
+    }
+    if (all && !entries.length) {
+      rejectedFiles = [];
+      $("local-feedback").textContent = "";
+      $("folder-feedback").textContent = "";
+    }
+    // A failed record may have been hidden by its now-deleted retry.
+    if (all && [...failed].some((id) => !entries.some((entry) => entry.id === id))) {
+      await restoreJobs();
+    }
+    let outcome = `已删除 ${deleted.size} 个已完成任务的记录。`;
+    if (all) outcome = !entries.length && !failed.size ? "任务列表已清空。" : `已清除 ${removedCount} 条任务记录。`;
+    $("notice").textContent = `${outcome}PDF、PNG 和视频文件全部保留。${failed.size ? `另有 ${failed.size} 个记录删除失败，请重试。` : ""}`;
   } catch (error) {
     $("notice").textContent = error.status === 404
       ? "当前后台尚未加载批量删除功能，请重新启动 start_web.bat 后刷新页面；文件不会被删除。"
       : error.message;
   } finally {
-    deletingCompleted = false;
+    deleting = null;
     updateCount();
   }
-});
+}
+$("delete-completed").addEventListener("click", () => deleteJobs("completed"));
+$("delete-all").addEventListener("click", () => deleteJobs("all"));
 $("download-all").addEventListener("click", async () => {
   if ($("download-all").disabled) return;
   downloadingAll = true;
@@ -552,14 +594,16 @@ $("scan-folder").addEventListener("click", async () => {
   finally { $("scan-folder").disabled = false; }
 });
 $("setup-downloader").addEventListener("click", async () => {
-  $("setup-downloader").disabled = true;
+  if (installingDownloader || deleting === "all") return;
+  installingDownloader = true;
+  updateCount();
   try {
     const job = await post("/api/downloader");
     const entry = addEntry({ name: job.filename, kind: "downloader", state: "queued", id: job.id });
     entry.actions.replaceChildren();
     poll(entry);
   } catch (error) { $("notice").textContent = error.message; }
-  finally { $("setup-downloader").disabled = false; }
+  finally { installingDownloader = false; updateCount(); }
 });
 $("file-input").addEventListener("change", (event) => {
   addFiles(event.target.files);
@@ -590,21 +634,29 @@ $("convert-form").addEventListener("submit", async (event) => {
   const options = { crop_top: $("crop-top").value, crop_bottom: $("crop-bottom").value, remove_qr: String($("remove-qr").checked), enhance_pdf: String($("enhance-pdf").checked), sample_interval: $("sample-interval").value, mode: $("output-mode").value };
   const downloadOptions = { referer: $("referer").value.trim(), cookies_from_browser: $("cookies-from-browser").value.trim(), add_headers: $("add-headers").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) };
   const pending = entries.filter((entry) => entry.state === "pending");
-  if (uploading || !pending.length) return;
+  if (uploading || deleting === "all" || !pending.length) return;
   uploading = true;
-  // Reserve every entry now so it cannot be removed while awaiting an upload.
+  // Keep untouched entries pending so they can be cleared before their submission starts.
   for (const entry of pending) {
-    entry.state = "uploading";
-    entry.actions.replaceChildren();
+    entry.actions.children[0].disabled = true;
     entry.status.textContent = "等待提交…";
   }
   updateCount();
   for (const entry of pending) {
+    if (deleting === "all") break;
+    entry.state = "uploading";
+    entry.actions.replaceChildren();
     entry.status.textContent = entry.kind === "file" ? "正在上传…" : "正在提交…";
     setProgress(entry, entry.kind === "file" ? "上传到本机" : "提交任务", entry.kind === "file" ? "0%" : "请稍候", entry.kind === "file" ? 0 : null);
     try {
-      await submitEntry(entry, { ...options, ...(entry.kind === "url" ? downloadOptions : {}) });
+      currentSubmission = submitEntry(entry, { ...options, ...(entry.kind === "url" ? downloadOptions : {}) });
+      await currentSubmission;
     } catch (error) { showError(entry, error); }
+  }
+  currentSubmission = null;
+  for (const entry of pending.filter((item) => item.state === "pending")) {
+    entry.actions.children[0].disabled = false;
+    entry.status.textContent = "已添加 · 等待开始";
   }
   uploading = false;
   updateCount();

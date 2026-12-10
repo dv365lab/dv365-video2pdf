@@ -95,6 +95,30 @@ class WebRecoveryTests(unittest.TestCase):
         self.assertEqual(self.request('POST', '/api/jobs/completed/delete'),
                          (200, {'deleted_ids': [], 'failed_ids': []}))
 
+    def test_clear_all_statuses_and_retry_history_survives_restart(self):
+        ids = {}
+        for state in ('queued', 'running', 'done', 'error', 'interrupted', 'review', 'screenshots'):
+            job_id = self.server.add_job(state)
+            self.server.update(job_id, status=state)
+            ids[state] = job_id
+        self.server.update(ids['error'], retry_job_id=ids['done'])
+        route = '/api/jobs/all/delete'
+        self.assertEqual(self.request('POST', route, token='invalid')[0], 403)
+        status, result = self.request('POST', route)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(result['deleted_ids']), set(ids.values()))
+        self.assertEqual(result['failed_ids'], [])
+        self.assertEqual(self.request('POST', route), (200, {'deleted_ids': [], 'failed_ids': []}))
+        self.assertEqual(self.request('GET', '/api/jobs')[1]['jobs'], [])
+        self.assertEqual(self.request('GET', '/api/jobs/pdf-bundle')[0], 404)
+        self.assertEqual(self.request('GET', '/api/jobs/' + ids['done'] + '/pdf')[0], 404)
+        self.assertEqual(self.request('POST', '/api/jobs/' + ids['error'] + '/retry')[0], 404)
+        self.assertEqual(self.request('POST', '/api/jobs/' + ids['review'] + '/review',
+                                      {'action': 'generate'})[0], 404)
+        _, new_job = self.add_local()
+        restored = self.request('GET', '/api/jobs', server=self.start_server())[1]['jobs']
+        self.assertEqual([job['id'] for job in restored], [new_job['id']])
+
     def test_deleted_records_stay_deleted_after_restart_and_keep_every_file(self):
         source, job = self.add_local()
         folder = self.root / 'jobs' / job['id']

@@ -312,11 +312,17 @@ class WebUITests(unittest.TestCase):
     def test_review_compose_preserves_pdf_enhancement_option(self):
         folder = self.root / 'review-slides'
         folder.mkdir()
+        (folder / 'slide.png').touch()
         options = web_ui.parse_options({'mode': 'review', 'enhance_pdf': True})
         job_id = self.server.add_job('review-slides', 'screenshots', source=folder, options=options)
-        self.server.update(job_id, screenshots_path=str(folder))
+        self.server.update(job_id, status='review', screenshots_path=str(folder))
+        with patch.object(self.server.executor, 'submit') as submit:
+            self.assertEqual(self.post_json('/api/jobs/' + job_id + '/review', {'action': 'generate'})[0], 202)
+        # The queued worker keeps its inputs even if the list is cleared before it runs.
+        self.assertEqual(self.post_json('/api/jobs/all/delete')[1]['deleted_ids'], [job_id])
+        worker, *arguments = submit.call_args.args
         with patch.object(self.server, 'run_command') as run, patch.object(self.server, 'finish_pdf'):
-            self.server.compose(job_id)
+            worker(*arguments)
         command = run.call_args.args[1]
         self.assertEqual(command[-2:], [str(folder), 'true'])
         self.assertIn('enhance_pdf=sys.argv[3]', command[5])
@@ -376,6 +382,49 @@ class WebUITests(unittest.TestCase):
             self.assertEqual(len(document.pages), 1)
             image = next(iter(document.pages[0].images.values()))
             self.assertEqual((image.Width, image.Height), (64, 54))
+
+    def test_clear_all_during_conversion_keeps_running_and_queued_outputs(self):
+        from PIL import Image
+
+        source = self.root / 'slides'
+        source.mkdir()
+        Image.new('RGB', (64, 64), 'white').save(source / '000.png')
+        video = self.make_video()
+        started, resume = threading.Event(), threading.Event()
+        parse_progress = web_ui.parse_progress
+
+        def pause_at_progress(line):
+            started.set()
+            if not resume.wait(20):
+                raise TimeoutError('conversion was not released')
+            return parse_progress(line)
+
+        with patch.object(web_ui, 'parse_progress', side_effect=pause_at_progress):
+            try:
+                status, running = self.upload('lesson.avi', video)
+                self.assertEqual(status, 202)
+                self.assertTrue(started.wait(15))
+                status, queued = self.post_json('/api/sources', {'kind': 'screenshots', 'source': str(source)})
+                self.assertEqual(status, 202)
+                self.assertEqual(self.server.snapshot(running['id'])['status'], 'running')
+                self.assertEqual(self.server.snapshot(queued['id'])['status'], 'queued')
+                status, result = self.post_json('/api/jobs/all/delete')
+                self.assertEqual(status, 200)
+                self.assertEqual(set(result['deleted_ids']), {running['id'], queued['id']})
+            finally:
+                resume.set()
+            self.server.executor.submit(lambda: None).result(timeout=30)
+
+        self.assertEqual(json.loads(self.request('GET', '/api/jobs')[2])['jobs'], [])
+        for job_id in result['deleted_ids']:
+            folder = self.server.work_root / job_id
+            self.assertTrue(json.loads((folder / 'job.json').read_text('utf-8'))['job']['deleted'])
+            pdf, = (folder / 'output').glob('*.pdf')
+            with pikepdf.open(pdf) as document:
+                self.assertEqual(len(document.pages), 1)
+        self.assertEqual((self.server.work_root / running['id'] / 'lesson.avi').read_bytes(), video)
+        self.assertEqual((self.server.work_root / queued['id'] / 'output/slides/000.png').read_bytes(),
+                         (source / '000.png').read_bytes())
 
     def test_identical_filenames_have_independent_results(self):
         data = self.make_video()

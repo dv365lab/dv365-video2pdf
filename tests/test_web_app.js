@@ -60,6 +60,8 @@ async function run() {
   let nextJobState = null;
   let pollFailure = null;
   let failUpload = false;
+  let holdUpload = false;
+  let finishUpload = null;
   let expireToken = false;
   let restoredJobs = [];
   let legacyListing = false;
@@ -69,6 +71,7 @@ async function run() {
   let deleteFailure = false;
   let deletionPending = false;
   let releaseDeletion = null;
+  let failedDeleteId = null;
   class Upload {
     constructor() { this.upload = new Element(); }
     open(method, url) { this.url = url; }
@@ -76,9 +79,13 @@ async function run() {
     send(file) {
       requests.push({ url: this.url, file });
       if (failUpload) { failUpload = false; this.onerror(); return; }
-      this.status = 202;
-      this.responseText = JSON.stringify({ id: String(requests.length) });
-      this.onload();
+      const finish = () => {
+        this.status = 202;
+        this.responseText = JSON.stringify({ id: String(requests.length) });
+        this.onload();
+      };
+      if (holdUpload) finishUpload = finish;
+      else finish();
     }
   }
   const browserWindow = new Element();
@@ -123,14 +130,16 @@ async function run() {
         apiRequests.push({ url, body, headers: options.headers });
         assert.equal(options.headers["X-Upload-Token"], "token");
         if (expireToken) { expireToken = false; return { ok: false, status: 403, json: async () => ({error: "Expired token"}) }; }
-        if (url === "/api/jobs/completed/delete") {
+        if (url === "/api/jobs/completed/delete" || url === "/api/jobs/all/delete") {
           if (deletionPending) await new Promise((resolve) => { releaseDeletion = resolve; });
           if (deleteFailure) return {ok: false, status: 500, json: async () => ({error: "任务记录暂时无法写入。"})};
+          const all = url === "/api/jobs/all/delete";
           const deleted = new Set([...requests.map((_, index) => String(index + 1)),
-            ...[...jobs.values(), ...restoredJobs].filter((job) => ["done", "screenshots"].includes(job.status)).map((job) => job.id)]);
+            ...[...jobs.values(), ...restoredJobs].filter((job) => all || ["done", "screenshots"].includes(job.status)).map((job) => job.id)]);
+          const failed = deleted.delete(failedDeleteId) ? [failedDeleteId] : [];
           restoredJobs = restoredJobs.filter((job) => !deleted.has(job.id));
           for (const [key, job] of jobs) if (deleted.has(job.id)) jobs.delete(key);
-          return {ok: true, json: async () => ({deleted_ids: [...deleted], failed_ids: []})};
+          return {ok: true, json: async () => ({deleted_ids: [...deleted], failed_ids: failed})};
         }
         if (url === "/api/local-sources") {
           if (localSourceStatus === 404) return {ok:false,status:404,json:async()=>({error:"接口不存在。"})};
@@ -173,6 +182,8 @@ async function run() {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(getElement("download-all").disabled, true, "no PDF is ready initially");
   assert.equal(getElement("delete-completed").disabled, true, "no completed record can be deleted initially");
+  const clearAll = getElement("delete-all");
+  assert.equal(clearAll.disabled, true, "an empty task list cannot be cleared");
   const initialElements = createdElements.length;
   getElement("download-all").handlers.click();
   assert.equal(createdElements.length, initialElements, "disabled download must not start a request");
@@ -497,6 +508,7 @@ async function run() {
   assert.equal(apiRequests.filter((request) => request.url === "/api/jobs/completed/delete").length, deleteRequests);
   releaseDeletion();
   await deleting;
+  deletionPending = false;
   assert.ok(completedCards.every((card) => card.removed));
   assert.ok(cards.filter((card) => !completedCards.includes(card)).every((card) => !card.removed));
   assert.equal(pendingCard.removed, undefined);
@@ -504,9 +516,72 @@ async function run() {
   assert.equal(getElement("download-all").disabled, true);
   assert.equal(getElement("delete-completed").disabled, true);
   assert.match(getElement("notice").textContent, /文件.*保留/);
+  const countAfterCompletedDeletion = getElement("queue-count").textContent;
   await getElement("restore-jobs").handlers.click();
   assert.equal(getElement("delete-completed").disabled, true, "deleted records must not reappear on restore");
-  console.log("Uploads, drop feedback, stage percentages, page counts, review and folder actions: passed");
+  assert.equal(getElement("queue-count").textContent, countAfterCompletedDeletion, "the replaced retry parent stays hidden");
+
+  for (const status of ["queued", "review", "interrupted", "done", "screenshots"]) {
+    restoredJobs.push({ ...restored, id: "clear-" + status, status });
+  }
+  await getElement("restore-jobs").handlers.click();
+  const countBeforeClear = getElement("queue-count").textContent;
+  deleteFailure = true;
+  await clearAll.handlers.click();
+  assert.equal(getElement("queue-count").textContent, countBeforeClear, "a failed clear must keep the list retryable");
+  assert.match(getElement("notice").textContent, /暂时无法写入/);
+  assert.equal(clearAll.disabled, false);
+
+  deleteFailure = false;
+  failedDeleteId = "parent"; // A hidden retry parent must become visible if clearing its record fails.
+  deletionPending = true;
+  const clearRequests = () => apiRequests.filter((request) => request.url === "/api/jobs/all/delete").length;
+  const beforeClear = clearRequests();
+  const clearing = clearAll.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(clearAll.disabled, true);
+  assert.equal(getElement("convert").disabled, true);
+  await clearAll.handlers.click();
+  assert.equal(clearRequests(), beforeClear + 1, "a second click must not submit a second clear");
+  releaseDeletion();
+  await clearing;
+  deletionPending = false;
+  assert.equal(pendingCard.removed, true, "clear must also remove pending files held only in the browser");
+  const remaining = getElement("jobs").children.filter((card) => !card.removed);
+  assert.equal(remaining.length, 1, "only the record that failed to delete should remain");
+  assert.equal(remaining[0].className, "job error");
+  assert.equal(scheduledPolls.length, 0, "cleared running and queued tasks must stop polling");
+  assert.match(getElement("notice").textContent, /失败/);
+
+  failedDeleteId = null;
+  await clearAll.handlers.click();
+  assert.equal(getElement("queue-count").textContent, "0 个任务");
+  assert.equal(getElement("empty").hidden, false);
+  assert.equal(clearAll.disabled, true);
+  assert.equal(getElement("drop-feedback").hidden, true);
+  assert.equal(getElement("retry-failed").disabled, true);
+  await getElement("restore-jobs").handlers.click();
+  assert.equal(getElement("queue-count").textContent, "0 个任务");
+
+  // Clearing a batch during its first upload must also cover that late server ID.
+  getElement("file-input").handlers.change({target: {files: [
+    {name: "first.avi", size: 100}, {name: "second.avi", size: 100},
+  ]}});
+  holdUpload = true;
+  const alreadyUploaded = requests.length;
+  const submitting = getElement("convert-form").handlers.submit({preventDefault() {}});
+  assert.equal(requests.length, alreadyUploaded + 1);
+  const beforeUploadClear = clearRequests();
+  const clearDuringUpload = clearAll.handlers.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(clearRequests(), beforeUploadClear, "wait for the in-flight upload before clearing its server record");
+  holdUpload = false;
+  finishUpload();
+  await Promise.all([submitting, clearDuringUpload]);
+  assert.equal(requests.length, alreadyUploaded + 1, "the remaining selected file must never be uploaded");
+  assert.equal(clearRequests(), beforeUploadClear + 1);
+  assert.equal(getElement("queue-count").textContent, "0 个任务");
+  console.log("Uploads, drop feedback, stage percentages, page counts, review, folder actions and clearing the task list: passed");
 }
 
 run().catch((error) => { console.error(error); process.exitCode = 1; });
